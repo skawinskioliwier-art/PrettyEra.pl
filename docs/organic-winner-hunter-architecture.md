@@ -1,739 +1,436 @@
-# ORGANIC WINNER HUNTER — Architektura systemu (v1.0, do akceptacji)
+# ORGANIC WINNER HUNTER — Architektura systemu (v2.0 — ZERO COST)
 
 > Dokument projektowy. **Nic nie jest jeszcze zaimplementowane.**
 > Cel systemu: odpowiedzieć na jedno pytanie — *„Na jaki produkt warto poświęcić mój czas w Polsce?”*
+>
+> **Zmiana względem v1.0:** budżet operacyjny = **0 zł/mies.** Kosztorys 600–1750 zł został odrzucony.
+> Cel operacyjny: **3–5 kandydatów dziennie**, jeden użytkownik.
 
 ---
 
-## 0. Zasada konstrukcyjna nr 1 — skąd bierze się „quality > quantity”
+## 0. Co zmienia ograniczenie „zero kosztu”
 
-Jakość nie bierze się z lepszego promptu. Bierze się z **trzech twardych decyzji architektonicznych**:
+Zerowy budżet nie zmienia tego, *jak system ocenia produkty*. Zmienia to, *ile danych może zobaczyć* i *skąd je bierze*.
 
-**1. Model językowy nigdy nie produkuje liczby, która staje się metryką.**
-LLM robi wyłącznie: ekstrakcję encji produktu, generowanie aliasów, klasyfikację komentarzy, ocenę rubrykową creative/risk.
-Wszystkie liczby (views, twórcy, oferty, ceny, daty) pochodzą z kolektorów i lądują w bazie z `source_url` + `observed_at`.
-Scoring to **deterministyczny kod**, nie osąd modelu. Ten sam produkt = ten sam wynik, powtarzalnie.
+| Warstwa | v1.0 (płatna) | v2.0 (zero cost) | Czy jakość spada? |
+|---|---|---|---|
+| Scoring, bramki, Confidence | deterministyczny kod | **bez zmian** | nie |
+| Evidence Pack + walidator cytowań | walidator mechaniczny | **bez zmian** | nie |
+| Schemat bazy | Postgres | **bez zmian** (lokalnie) | nie |
+| Zbieranie danych | Apify, SERP API | darmowe API + lokalny Playwright | **tak — 15× mniejszy wolumen** |
+| Pipeline AI | Haiku → Sonnet → Opus przez API | heurystyki → lokalny LLM → Claude Code | częściowo (rekompensowane) |
+| Hosting | Vercel + Inngest + R2 | **Twój komputer** | nie |
+| Kadencja | tygodniowa | **dzienna** | poprawa |
 
-**2. Każdy output LLM bez `evidence_refs` jest odrzucany przez walidator.**
-Model musi wskazać `content_item_id` / `comment_id`, na których oparł twierdzenie. Brak referencji → output nie wchodzi do bazy (nie „ostrzeżenie” — odrzucenie).
+**Rekompensata za mniejszy wolumen** — trzy mechanizmy, które w v1.0 nie były potrzebne:
 
-**3. Selekcja odbywa się na bramkach, nie na średniej ważonej.**
-Średnia ważona pozwala świetnemu Poland Gap uratować słaby dowód organiczny. Dlatego przed scoringiem działa zestaw **hard gates** (§7.2). Produkt, który ich nie przejdzie, nie może zostać HIGH-CONVICTION — niezależnie od tego, jak ładnie wygląda.
-
-Konsekwencja: system domyślnie mówi **NIE**. Lejek §3.4 pokazuje, ile odpada na każdym etapie.
+1. **Rolling Universe** (§2) — system nie ocenia „dzisiejszych filmów”, tylko utrzymuje rosnącą bazę śledzonych produktów i codziennie ją przelicza.
+2. **Ostre zawężenie zasiewu** — 3–5 kategorii zamiast pełnego spektrum. Mniej danych o wszystkim, tyle samo danych o tym, co się liczy.
+3. **Człowiek w pętli** — 10 minut dziennie z Twojej strony zastępuje warstwę automatycznej weryfikacji, która w v1.0 kosztowała pieniądze. Twoje werdykty od dnia 1 zasilają learning loop, co jest *cenniejsze* niż to, co kupowałeś za 1750 zł.
 
 ---
 
-## 1. Proponowany stack
+## 1. Uczciwa matematyka: czy „3–5 dziennie” jest realne?
 
-| Warstwa | Wybór | Dlaczego |
+Nie owijam: **przy zerowym koszcie system nie odkryje 3–5 *nowych* winnerów każdego dnia.** Nikt tego nie zrobi — tyle nowych, mocnych produktów po prostu nie powstaje dziennie na świecie. Gdyby system codziennie wypluwał 5 świeżych „winnerów”, to znaczyłoby, że obniża próg.
+
+Ale **3–5 pozycji na dziennej tablicy jest w pełni realne i uczciwe** — pod warunkiem, że zdefiniujemy je poprawnie:
+
+> **DAILY BOARD** = 5 produktów z całego śledzonego universum, **których dowody zmieniły się dzisiaj** na tyle, że zmieniły ich pozycję.
+
+Produkt pierwszy raz zauważony 3 tygodnie temu, który **dzisiaj** przekroczył próg dowodu organicznego, jest dzisiejszym kandydatem — i to jest właśnie ten moment, na który czekasz. Odkrycie to zdarzenie, nie data pierwszego kontaktu.
+
+**Realistyczny rozkład dziennej tablicy** (po okresie rozbiegu):
+
+| Pozycja | Typowo dziennie | Co to znaczy |
 |---|---|---|
-| Język | **TypeScript** (całość, monorepo pnpm + Turborepo) | Jeden język od kolektorów po dashboard. Python dałby ładniejszą analitykę, ale dokłada drugi runtime, drugi deploy i drugi zestaw zależności dla projektu prowadzonego przez jedną osobę. Ciężkie agregacje i tak robi Postgres. |
-| Baza | **PostgreSQL 16** (Neon lub Supabase) + `pgvector` + `pg_trgm` | Jedna baza na fakty, wektory dedupu i wyszukiwanie tekstowe. Partycjonowanie miesięczne dla tabel szeregów czasowych. |
-| ORM / migracje | **Drizzle ORM** | SQL-first, migracje w repo, typy generowane ze schematu. |
-| Orkiestracja | **Inngest** (kroki, retry, cron, concurrency, durable state) | Pipeline to długi łańcuch kroków z retry i limitami kosztów. Inngest daje to bez utrzymywania Redisa i workerów. *Fallback:* BullMQ + Redis, jeśli chcesz pełny self-host. |
-| Dashboard | **Next.js 15 (App Router)** + Tailwind + shadcn/ui + TanStack Table/Query | Znasz ten stack z obecnego repo. Server Components do ciężkich list, client tylko tam, gdzie trzeba. |
-| AI | **Anthropic API** — Haiku 4.5 (tani filtr) → Sonnet 5 (analiza) → Opus 5 (deep + weryfikacja) | Trójstopniowy pipeline kosztowy (§9). Structured output przez tool-use z JSON Schema. |
-| Embeddingi | `voyage-3-lite` lub `text-embedding-3-small`, 512–1024 dim | Wyłącznie do deduplikacji produktów. Tanie, wsadowe. |
-| Scraping social | **Apify** (aktorzy IG / TikTok / YT) jako główny dostawca; **YouTube Data API v3** oficjalnie | Managed, pay-per-result, utrzymywany przez dostawcę. Nie piszemy własnych scraperów IG — to koszt utrzymania, nie przewaga. |
-| SERP / Google | **Serper.dev** lub DataForSEO (SERP PL + globalny), Google Trends przez `google-trends-api` | Trends tylko jako sygnał kierunkowy, nigdy jako jedyny dowód. |
-| Reklamy | **Meta Ad Library API** (oficjalne) | Sygnał komercyjny + wykrywanie konkurencji PL. |
-| Marketplace PL | Allegro **Open API** (oficjalne, oferty + ceny), Ceneo/OLX przez SERP | Allegro to najtwardsze źródło saturacji PL. |
-| Sourcing | AliExpress / CJdropshipping (dostępne endpointy lub SERP) | Weryfikacja sourceability i landed cost. |
-| Storage dowodów | **Cloudflare R2** | Miniatury, screenshoty SERP, snapshoty ofert — dowód musi przeżyć skasowanie treści. |
-| Hosting | Dashboard: Vercel. Worker/pipeline: Inngest + Vercel functions lub Railway | Minimalny ops. |
-| Obserwowalność | Sentry + tabela `pipeline_runs` (koszt, tokeny, czas, błędy per etap) | Koszt AI musi być widoczny per run, inaczej wymknie się spod kontroli. |
+| 🔥 HIGH-CONVICTION TEST | **0–2** | pełny Evidence Pack, gotowe do testu budżetem |
+| 🟡 STRONG WATCH | 2–4 | mocny sygnał, brakuje 1–2 konkretnych dowodów (lista jawna) |
+| Razem na tablicy | **5** | zawsze 5 pozycji albo mniej + uzasadnienie |
 
-**Świadomie NIE w V1:** własny ML, analiza klatek wideo, transkrypcja wszystkich filmów, Kafka, mikroserwisy, Elasticsearch.
+**Okres rozbiegu jest realny i muszę go zaznaczyć:** przez pierwsze ~10–14 dni tablica będzie chuda, bo `momentum` i `history_depth` wymagają historii, a Confidence bez nich nie przekroczy progu 70. **Pierwszy HIGH-CONVICTION realistycznie ok. dnia 10–14.** Nie obniżam progu, żeby to przyspieszyć — to byłoby dokładnie to, przed czym system ma chronić.
 
 ---
 
-## 2. Architektura modułowa
+## 2. Rolling Universe — mechanizm dziennej tablicy
+
+To jedyna prawdziwie nowa koncepcja względem v1.0.
 
 ```
-owh/
-├─ apps/
-│  ├─ dashboard/                 # Next.js — HOME / DISCOVER / PRODUCT / WATCHLIST / REJECTED / SOURCES / SETTINGS
-│  └─ pipeline/                  # Inngest functions — orkiestracja etapów
-├─ packages/
-│  ├─ core/                      # typy domenowe, kontrakty, enumy powodów odrzucenia
-│  ├─ db/                        # schema Drizzle, migracje, repozytoria, widoki
-│  ├─ collectors/                # adaptery źródeł (wymienne)
-│  │   ├─ instagram/ tiktok/ youtube/ serp/ trends/ allegro/ meta-ads/ marketplace/ supplier/
-│  ├─ product-detection/         # LLM: film -> kandydat produktu
-│  ├─ product-normalization/     # kanonizacja nazw, taksonomia, aliasy
-│  ├─ deduplication/             # blocking + trigram + embedding + LLM tie-break
-│  ├─ social-signals/            # agregaty organiczne, rollupy dzienne/tygodniowe
-│  ├─ momentum/                  # szeregi czasowe, trend direction, akceleracja
-│  ├─ comment-analysis/          # klasyfikacja intencji zakupowej
-│  ├─ commercial-validation/     # sprzedawcy, ceny, reklamy, sourceability
-│  ├─ poland-gap/                # saturacja PL + weryfikacja istnienia popytu
-│  ├─ risk/                      # regulacje, IP, zwroty, logistyka
-│  ├─ scoring/                   # bramki, subscore'y, Winner Score, Confidence Score
-│  ├─ evidence/                  # builder Evidence Pack + walidator cytowań
-│  ├─ ranking/                   # klasyfikacja HIGH-CONVICTION / WATCH / REJECT
-│  ├─ alerts/                    # progi z histerezą
-│  └─ llm/                       # router modeli, budżet, cache, walidacja schematów
-└─ docs/
+UNIVERSE = wszystkie produkty kiedykolwiek wykryte (rośnie ~35/dzień → ~1000 po miesiącu)
+   ↓ codziennie o 06:00
+RE-POLL: odśwież metryki śledzonych materiałów (YouTube API: ~1 jednostka na 50 filmów)
+   ↓
+RE-SCORE: przelicz Winner + Confidence dla całego universum (koszt: 0, to czysty SQL + kod)
+   ↓
+DELTA: policz zmianę względem wczoraj dla każdego produktu
+   ↓
+KANDYDACI DNIA = produkty, gdzie zaszła istotna zmiana
+   ↓
+DAILY BOARD = TOP 5 wg (winner × confidence)
 ```
 
-### 2.1 Kontrakty między modułami (szkic)
+**Co kwalifikuje się jako „istotna zmiana”** (co najmniej jedna):
 
-```ts
-// Źródło danych jest wymienne — pipeline nie wie, czy to Apify, API czy plik.
-export interface Collector {
-  readonly platform: Platform;
-  readonly capabilities: CollectorCapabilities;   // czy daje komentarze, shares, saves, historię
-  discover(q: DiscoveryQuery): AsyncIterable<RawContentItem>;
-  refresh(ids: ExternalId[]): AsyncIterable<MetricObservation>;  // ponowny pomiar tego samego itemu
-  fetchComments(id: ExternalId, limit: number): AsyncIterable<RawComment>;
-}
-
-export interface Stage<In, Out> {
-  name: StageName;
-  run(input: In, ctx: StageContext): Promise<StageResult<Out>>;  // + cost, tokens, warnings
-}
-
-export interface SubScorer {
-  key: ScoreKey;                                   // 'organic_proof' | 'momentum' | ...
-  // zwraca UNKNOWN zamiast zgadywać — brak danych NIE jest zerem
-  score(p: ProductFeatureSet): { value: number | 'UNKNOWN'; reasons: Reason[]; evidence: EvidenceRef[] };
-}
-```
-
-Jedna reguła obowiązuje wszędzie: **`UNKNOWN` ≠ `0`.** Zero to zmierzony brak. `UNKNOWN` to brak pomiaru — nie obniża Winner Score, obniża Confidence i zawęża zbiór wag (§8.3).
-
----
-
-## 3. Przepływ danych
-
-```mermaid
-flowchart TD
-    A[SEEDING<br/>hashtagi, frazy zakupowe, watchlist twórców,<br/>trendy marketplace] --> B[COLLECTION<br/>IG / TikTok / YT / SERP]
-    B --> C[(content_items<br/>+ metric_observations<br/>surowe, ze znacznikiem czasu)]
-    C --> D{CHEAP FILTER<br/>heurystyki + Haiku<br/>czy w ogóle jest produkt fizyczny?}
-    D -->|~90% odpada| X1[log odrzuceń]
-    D --> E[PRODUCT DETECTION<br/>Sonnet, structured output]
-    E --> F[NORMALIZATION<br/>kanoniczna nazwa + taksonomia]
-    F --> G[DEDUPLICATION<br/>blocking + trigram + embedding<br/>+ LLM tylko w szarej strefie]
-    G --> H[(products<br/>product_aliases<br/>product_content_links)]
-    H --> I[SIGNAL AGGREGATION<br/>rollupy dzienne i tygodniowe]
-    I --> J[MOMENTUM<br/>trend direction, akceleracja]
-    I --> K[CREATOR DIVERSITY<br/>HHI, niezależność, wykrywanie seedingu]
-    I --> L[COMMENT INTENT<br/>Haiku, batch]
-    H --> M[COMMERCIAL VALIDATION<br/>sprzedawcy, ceny, ads, sourcing]
-    H --> N[POLAND GAP<br/>saturacja PL + test istnienia popytu]
-    H --> O[RISK<br/>regulacje, IP, zwroty, logistyka]
-    J & K & L & M & N & O --> P{HARD GATES}
-    P -->|nie przechodzi| R1[REJECTED<br/>z kodem powodu — nie kasujemy]
-    P --> Q[SCORING<br/>Winner Score + Confidence Score]
-    Q --> S{TOP kandydaci?}
-    S -->|nie| R2[WATCHLIST<br/>+ lista brakujących dowodów]
-    S -->|tak, ~20/tydz| T[DEEP ANALYSIS<br/>Opus + weryfikacja krzyżowa]
-    T --> U[EVIDENCE PACK<br/>walidator cytowań]
-    U -->|brak źródła dla twierdzenia| R2
-    U --> V[RANKING<br/>TOP 5 HIGH-CONVICTION TEST]
-    V --> W[DASHBOARD + ALERTY]
-```
-
-### 3.1 Seeding — skąd biorą się kandydaci
-
-Nie skanujemy „całego Instagrama”. Zasiew jest celowany:
-- **Frazy intencji odkrycia:** „i didn't know i needed this”, „tiktok made me buy it”, „amazon finds”, „viral gadget”, „genius product”, „where can i buy” + odpowiedniki DE/FR/IT/ES.
-- **Hashtagi kategorii** × geo (US/UK/CA/AU/DE/FR/IT/ES).
-- **Watchlist twórców** — konta, które historycznie pokazywały produkty, które później sprzedawały.
-- **Reverse-seed z marketplace'ów** — rosnąca liczba recenzji na Amazon/AliExpress → sprawdź, czy istnieje ruch organiczny.
-- **Meta Ad Library (zagranica)** — długo działające reklamy jako sygnał wtórny do *sprawdzenia*, nigdy jako dowód organiczny.
-
-### 3.2 Kadencja
-
-| Zadanie | Częstotliwość |
+| Zdarzenie | Próg |
 |---|---|
-| Discovery (nowe treści) | codziennie |
-| Refresh metryk śledzonych itemów | co 24 h (potrzebne do Δviews) |
-| Rollupy + momentum | codziennie |
-| Poland Gap (kandydaci ≥ próg) | 2×/tydzień |
-| Deep analysis (Opus) | 1×/tydzień, limit ~20 produktów |
-| Re-scoring całej bazy | 1×/tydzień lub przy zmianie wag |
+| `NEW_ENTRY` | produkt pierwszy raz przeszedł bramki G1–G4 |
+| `TIER_UP` | zmiana kategorii: REJECT→WATCH albo WATCH→HIGH-CONVICTION |
+| `SCORE_JUMP` | Winner Score +8 pkt lub więcej wobec wczoraj |
+| `CONFIDENCE_JUMP` | Confidence +10 pkt — dowody dojrzały |
+| `MOMENTUM_FLIP` | trend direction zmienił się na `ACCELERATING` lub `EMERGING` |
+| `PL_URGENCY` | pojawił się pierwszy polski reklamodawca lub oferta → okno się zamyka |
 
-### 3.3 Świeżość danych
-
-Każda obserwacja ma `observed_at`. Wszędzie, gdzie liczy się „teraz”, stosujemy wagę wykładniczą z **half-life 21 dni**. Produkt viralowy 8 miesięcy temu dostaje wagę ~0.03 — nie zero (historia jest dowodem, że kategoria działa), ale nie napędza momentum.
-Dane starsze niż 90 dni bez odświeżenia są oznaczane `STALE` i obniżają Confidence.
-
-### 3.4 Kształt lejka (założenie projektowe, do zmierzenia)
-
-```
-~50 000  surowych materiałów / tydzień
-   ↓ cheap filter (brak produktu, śmieci, treści nieprodukowe)
-~ 5 000  materiałów z produktem
-   ↓ product detection
-~ 1 200  kandydatów produktowych
-   ↓ deduplikacja
-~   300  kanonicznych produktów
-   ↓ hard gates (organic proof, recency, dywersyfikacja)
-~    60  produktów wchodzi do scoringu pełnego
-   ↓ próg Winner + Confidence
-~    20  deep analysis (Opus)
-   ↓ Evidence Pack + walidacja
-     3–5 HIGH-CONVICTION TEST
-```
-
-Jeżeli w danym tygodniu wychodzi **zero** HIGH-CONVICTION — dashboard pokazuje zero i uzasadnienie. To poprawne działanie systemu, nie awaria.
+**Reguły anty-powtórkowe** (żeby tablica nie pokazywała w kółko tego samego):
+- produkt nie wraca na tablicę przez 7 dni, **chyba że** zmienił tier albo dostał `PL_URGENCY`;
+- każdy produkt na tablicy niesie etykietę **dlaczego dziś** (`NEW_ENTRY`, `TIER_UP`, …), nie samo „wysoki score”;
+- jeśli w danym dniu kwalifikuje się mniej niż 5 — tablica pokazuje mniej i mówi wprost dlaczego. Nigdy nie dobiera słabszych, żeby zapełnić miejsca.
 
 ---
 
-## 4. Źródła danych
+## 3. Zasady konstrukcyjne (bez zmian z v1.0)
 
-### 4.1 Organiczne (rdzeń systemu)
+1. **LLM nigdy nie produkuje liczby, która staje się metryką.** Każda liczba pochodzi z kolektora, z `source_url` i `observed_at`. Scoring to deterministyczny kod.
+2. **Każdy output LLM bez `evidence_refs` jest odrzucany przez walidator.** Mechanicznie, nie promptem.
+3. **Selekcja na twardych bramkach, nie na średniej ważonej.**
+4. **`UNKNOWN` ≠ `0`.** Brak pomiaru wypada ze średniej i obniża Confidence.
 
-| Źródło | Dostęp | Co daje | Ograniczenie |
+Zerowy koszt tych zasad nie rozluźnia. Wręcz przeciwnie — przy cieńszych danych to one są jedyną obroną przed fałszywym trafieniem.
+
+---
+
+## 4. Stack — wersja zerokosztowa
+
+| Warstwa | Wybór | Koszt | Uwagi |
 |---|---|---|---|
-| **TikTok** | Apify | views, likes, comments, shares, autor, data, opis, hashtagi | brak oficjalnego API do discovery; jakość zależy od aktora |
-| **YouTube Shorts** | oficjalne API v3 + Apify | views, likes, comments, kanał, data, opis — najstabilniejsze dane | limity quota |
-| **Instagram / Reels** | Apify | views/plays, likes, comments, autor, data | **najtrudniejsze źródło** — brak publicznego API, brak saves/shares, największa awaryjność |
-| **Komentarze** (wszystkie 3) | Apify | tekst + autor + data → intencja zakupowa | limity ilościowe per item |
+| Uruchomienie | **Lokalnie, Docker Compose na Twoim komputerze** | 0 zł | Rozwiązuje też problem IP: scraping z adresu domowego, bez proxy |
+| Język | TypeScript, monorepo pnpm | 0 zł | bez zmian |
+| Baza | **PostgreSQL 16 + pgvector + pg_trgm** w kontenerze | 0 zł | lokalnie = brak limitu rozmiaru |
+| ORM | Drizzle | 0 zł | bez zmian |
+| Kolejka zadań | **pg-boss** (kolejka oparta o Postgres) | 0 zł | zastępuje Inngest — zero dodatkowej infrastruktury, retry i cron w bazie |
+| Scheduler | systemowy cron / Task Scheduler → `pnpm run daily` | 0 zł | zastępuje Inngest cron |
+| Dashboard | Next.js 15, uruchamiany lokalnie na `localhost:3000` | 0 zł | zastępuje Vercel |
+| Scraping | **Playwright** z trwałym profilem przeglądarki | 0 zł | tylko tam, gdzie nie ma darmowego API |
+| Embeddingi | **`@xenova/transformers`** + `multilingual-e5-small` (ONNX, CPU, w Node) | 0 zł | ~120 MB, bez Pythona, bez Ollamy |
+| Tani filtr AI | **Ollama** + `qwen3:4b-instruct` lub `llama3.2:3b` | 0 zł | opcjonalny — patrz §6, Tier 1 |
+| Głęboka analiza | **Claude Code w trybie headless** (`claude -p`) | 0 zł dodatkowo | korzysta z Twojej istniejącej subskrypcji, nie z kredytów API |
+| Dowody / snapshoty | lokalny katalog `./evidence/` | 0 zł | zastępuje Cloudflare R2 |
+| Obserwowalność | tabela `pipeline_runs` + logi na dysku | 0 zł | Sentry niepotrzebny przy jednym użytkowniku |
 
-> **Uwaga do Twojego założenia.** Piszesz „najczęściej Instagram”. Zgoda co do tego, gdzie *Ty* szukasz — ale danymi IG jest najsłabszym źródłem (brak API, brak shares/saves, najwyższy koszt i awaryjność). Projekt zakłada: **TikTok + YouTube jako motor objętości, Instagram jako źródło potwierdzające i weryfikujące.** Produkt, który działa organicznie, prawie zawsze widać na wszystkich trzech — a wymóg „≥2 platformy” jest sam w sobie dobrym filtrem jakości (`crossplat` w §7.3).
+**Uczciwe dopowiedzenie do „głębokiej analizy”:** to nie jest magicznie darmowe — to jest **już opłacone** Twoją subskrypcją Claude i nie generuje nowego wydatku. Zużywa natomiast Twój limit użycia, dlatego liczba głębokich analiz jest jawnym pokrętłem (`DEEP_ANALYSIS_DAILY_LIMIT`), domyślnie **5/dzień na planie Pro**, do 15 na wyższym planie.
 
-### 4.2 Popyt i rynek
-
-Google Trends (globalny + PL, kierunkowo), Google SERP (globalny + PL), Allegro Open API, Ceneo/OLX/Erli przez SERP, Amazon/AliExpress (liczba sprzedawców, recenzje, tempo recenzji), sklepy Shopify/WooCommerce wykryte z SERP.
-
-### 4.3 Sygnały wtórne
-
-Meta Ad Library (globalnie + PL), TikTok Creative Center (jeśli dostępne), dostawcy (AliExpress/CJ) — cena, MOQ, czas wysyłki, liczba zamówień.
-
-Każde źródło implementuje ten sam interfejs `Collector` i deklaruje `capabilities`. Scoring pyta o capabilities zanim policzy metrykę — brak `shares` na IG nie psuje wyniku, tylko zawęża zbiór dostępnych cech i obniża pokrycie.
-
----
-
-## 5. Product detection, normalizacja i deduplikacja
-
-### 5.1 Detection (Sonnet, structured output)
-
-Wejście: opis + hashtagi + OCR z miniatury/pierwszej klatki + top 20 komentarzy (komentarze często *nazywają* produkt lepiej niż autor).
-
-Wyjście (walidowany JSON Schema):
-```jsonc
-{
-  "has_physical_product": true,
-  "product_name_raw": "bladeless neck fan",
-  "canonical_guess": "wearable bladeless neck fan",
-  "category_path": ["home", "climate", "personal cooling"],
-  "problem_solved": "przegrzewanie się w upale poza domem, bez zajmowania rąk",
-  "use_cases": ["dojazdy", "praca fizyczna", "festiwale"],
-  "variants_seen": ["biały", "czarny", "3 prędkości"],
-  "aliases": ["neck fan","portable neck air conditioner","mini neck fan","hands-free fan"],
-  "brand_visible": null,
-  "confidence": 0.86,
-  "evidence_refs": ["ci_8812","cm_44190"]
-}
-```
-`confidence < 0.6` lub brak `evidence_refs` → kandydat trafia do kolejki niepewnych, nie do produktów.
-
-### 5.2 Normalizacja
-
-Lowercase → usunięcie przymiotników marketingowych (`amazing`, `viral`, `2025`, `must-have`) ze słownika stop-modyfikatorów → lematyzacja → mapowanie na taksonomię kategorii (drzewo ~200 węzłów, stałe) → generacja wariantów morfologicznych.
-
-### 5.3 Deduplikacja — kaskada, nie jedno podejście
-
-1. **Blocking** — porównujemy tylko w obrębie tej samej gałęzi kategorii (redukcja par o ~99%).
-2. **Leksykalnie** — `pg_trgm` similarity ≥ 0.55 → kandydat na parę.
-3. **Wektorowo** — cosine na embeddingu `canonical + aliases + problem_solved`.
-   - `≥ 0.92` → automatyczny merge
-   - `0.75 – 0.92` → **szara strefa** → rozstrzyga LLM (Sonnet), pytanie zamknięte: „ten sam artykuł do kupienia, czy dwa różne?”
-   - `< 0.75` → osobne produkty
-4. **Merge log** — każde scalenie zapisane odwracalnie (`product_merges`), z powodem i progiem. Błędny merge da się cofnąć bez utraty danych.
-
-Kryterium akceptacji przed wdrożeniem: ręcznie oznaczony zbiór **200 par** — wymagana **precyzja ≥ 0.95** (fałszywy merge jest groźniejszy niż fałszywy podział, bo sztucznie pompuje dowód organiczny).
+**Czego już nie ma:** Vercel, Inngest, Cloudflare R2, Apify, Serper/DataForSEO, Sentry, Anthropic API billing, Neon/Supabase.
 
 ---
 
-## 6. Momentum — jak faktycznie go liczymy
+## 5. Darmowe źródła danych i budżet limitów
 
-### 6.1 Problem, którego nie da się obejść prompotem
+### 5.1 Oficjalne, darmowe API — kręgosłup systemu
 
-Platformy zwracają **licznik skumulowany**, nie przyrost. Żeby policzyć „wzrost wyświetleń”, trzeba zmierzyć ten sam materiał dwa razy. Dlatego momentum ma **dwa niezależne wejścia**:
-
-**(A) Cohort velocity — działa od pierwszego dnia.**
-Grupujemy materiały po `published_at` (tydzień publikacji) i liczymy per tydzień:
-`new_items`, `distinct_creators`, `sum_views_of_items_published_that_week`, `median_views`.
-To daje pełny szereg 8-tygodniowy **z jednego crawla** — bo daty publikacji już są w danych.
-
-**(B) Tracked velocity — dostępne po 2–3 tygodniach działania.**
-Δviews tych samych `content_item_id` między `metric_observations`. Dokładniejsze, ale wymaga historii.
-
-V1 opiera się na (A), a (B) wchodzi automatycznie, gdy uzbiera się historia — i podnosi Confidence, nie Winner Score.
-
-### 6.2 Obliczenia
-
-Dla każdej serii (8 tygodni, wagi z half-life 21 dni):
-
-```
-slope        = regresja liniowa na log10(1 + wartość) po tygodniach
-accel        = slope(ostatnie 4 tyg.) - slope(poprzednie 4 tyg.)
-wow_recent   = mediana tygodniowych zmian log10 z ostatnich 3 tygodni
-concentration_of_growth = udział wzrostu pochodzący od 1 twórcy
-```
-
-```
-momentum_raw =
-    0.35 * norm(slope_items)        // przyrost liczby materiałów
-  + 0.25 * norm(slope_views)        // przyrost zasięgu
-  + 0.25 * norm(slope_creators)     // przyrost liczby twórców  <- najważniejszy jakościowo
-  + 0.15 * norm(accel)              // przyspieszenie
-momentum = 100 * clamp01(momentum_raw) * (1 - 0.5 * concentration_of_growth)
-```
-
-### 6.3 Trend direction (etykieta jawna w UI)
-
-| Etykieta | Warunek |
-|---|---|
-| `EMERGING` | slope > 0, wolumen wciąż niski, ≥3 tygodnie wzrostu, rosnąca liczba twórców |
-| `ACCELERATING` | slope > 0 **i** accel > 0 |
-| `PLATEAU` | \|slope\| ≈ 0 przy wysokim wolumenie |
-| `DECLINING` | slope < 0 |
-| `SPIKE_AND_DIE` | jeden tydzień > 5× mediany, potem spadek — **karane osobno**, to sygnatura pojedynczego virala |
-| `INSUFFICIENT_HISTORY` | < 4 tygodnie danych → momentum = `UNKNOWN`, **nie 0** |
-
-Twój przykład z prompta rozstrzyga się poprawnie: 50k→150k→600k→2.1M daje `ACCELERATING` z rosnącym `slope_creators`; 5M→4.8M→2M→800k daje `DECLINING` i jest odrzucane bramką recency, mimo wyższych liczb bezwzględnych.
-
----
-
-## 7. Scoring
-
-### 7.1 Kolejność
-
-```
-HARD GATES  →  SUBSCORE'Y  →  WINNER SCORE  →  MODYFIKATOR RYZYKA  →  CONFIDENCE  →  DECYZJA
-```
-
-Bramki są pierwsze. Produkt odrzucony na bramce nie dostaje pełnej (drogiej) analizy.
-
-### 7.2 Hard gates
-
-| # | Bramka | Warunek | Skutek niespełnienia |
+| Źródło | Darmowy limit | Co daje | Rola |
 |---|---|---|---|
-| G1 | Dowód wieloźródłowy | ≥ 8 różnych twórców, z których każdy ma ≥1 materiał ≥ 25k views | max WATCH |
-| G2 | Aktualność | ≥ 40% kwalifikowanych materiałów opublikowanych w ostatnich 60 dniach | max WATCH |
-| G3 | Anty-jeden-viral | udział najmocniejszego twórcy w sumie views ≤ 60% | REJECT `SINGLE_CREATOR_VIRAL` |
-| G4 | Niezależność | ≥ 3 niezależnych twórców w ostatnich 30 dniach; brak sygnatury kampanii (§7.3) | max WATCH |
-| G5 | Regulacje | brak blokera: kosmetyki z roszczeniami, suplementy, wyroby medyczne, żywność, elektryka bez CE/GPSR | REJECT `REGULATORY_BLOCKER` |
-| G6 | Sourceability | znaleziony ≥1 dostawca z ceną i czasem wysyłki | max WATCH + `economics = UNKNOWN` |
-| G7 | Ekonomia | cena docelowa PL ≥ 3× landed cost | REJECT `MARGIN_TOO_LOW` |
-| G8 | Nie-saturacja PL | Poland Gap ≥ 60 | max WATCH |
-| G9 | Istnienie rynku | test popytu PL (§7.6) nie zwraca `NO_MARKET` | max WATCH + flaga |
+| **YouTube Data API v3** | **10 000 jednostek/dobę** (darmowe na zawsze) | wyszukiwanie, statystyki, komentarze, daty publikacji | **główny motor odkrywania i momentum** |
+| **Allegro REST API** | darmowe dla danych publicznych (rejestracja aplikacji + OAuth client credentials) | oferty, sprzedawcy, ceny, kategorie | **kręgosłup Poland Gap** |
+| **eBay Browse API** | darmowe, ~5 000 wywołań/dobę | liczba ofert i sprzedawców globalnie, pasma cen | commercial validation |
+| **Meta Ad Library API** | darmowe (wymaga weryfikacji tożsamości) | aktywne reklamy PL i zagraniczne, daty startu | konkurencja PL + długowieczność reklam |
+| **Reddit API** | darmowe, ~100 zapytań/min (użytek niekomercyjny) | identyfikacja produktów, język klientów, intencja zakupowa | detection + buying intent |
+| **Google Trends** | darmowe, nieoficjalne, agresywnie limitowane | kierunkowy popyt PL i globalny | tylko jedna z 4 przesłanek popytu |
 
-### 7.3 Subscore'y — konkretne wzory
+> **Zadanie Fazy 0:** każdy z tych limitów trzeba zweryfikować empirycznie przy zakładaniu kluczy — dostawcy zmieniają progi. Kolektor musi mieć twardy licznik i zatrzymywać się przed limitem, a nie dostawać 429.
 
-Wszystkie normalizacje logarytmiczne i przycięte do [0,1], żeby jeden film z 10M views nie zdominował wyniku.
+### 5.2 Budżet dobowy YouTube — realny rozpis 10 000 jednostek
 
-**ORGANIC PROOF (waga 25%)**
+To jest najważniejsza liczba całej architektury zerokosztowej.
+
+| Operacja | Koszt jednostkowy | Ile dziennie | Zużycie | Efekt |
+|---|---|---|---|---|
+| `search.list` (odkrywanie) | 100 j. | 50 zapytań | **5 000 j.** | do **2 500 nowych filmów** |
+| `videos.list` (statystyki, 50 ID naraz) | 1 j. | 110 wywołań | **110 j.** | 5 500 filmów: 2 500 nowych + **3 000 śledzonych** |
+| `commentThreads.list` (100 komentarzy) | 1 j. | 500 wywołań | **500 j.** | do **50 000 komentarzy** |
+| Rezerwa na retry i dobiegi | — | — | **~4 400 j.** | bufor bezpieczeństwa 44% |
+
+**Wniosek:** darmowa quota YouTube wystarcza na 2 500 nowych filmów **i** codzienne odświeżenie 3 000 śledzonych **i** 50 000 komentarzy — dziennie, za 0 zł. To znacznie więcej, niż sugerowałaby intuicja.
+
+**Efekt uboczny, który jest przewagą v2.0 nad v1.0:** codzienny re-poll za ~110 jednostek oznacza, że **tracked velocity** (Δviews tych samych filmów, §10) startuje po 2–3 dniach, a nie po 2–3 tygodniach. Momentum w wersji darmowej jest **dokładniejsze** niż w wersji płatnej, bo tygodniowa kadencja v1.0 dawała 4 punkty pomiarowe na miesiąc, a dzienna daje 30.
+
+### 5.3 Źródła bez darmowego API — lokalny Playwright
+
+Zbieranie z własnego adresu IP, w tempie zbliżonym do ludzkiego, wyłącznie dane publiczne.
+
+| Źródło | Wolumen dobowy | Rola | Ryzyko |
+|---|---|---|---|
+| **TikTok** (wyszukiwanie + hashtagi) | ~300–400 filmów | drugi motor odkrywania | umiarkowane, bez logowania |
+| **TikTok Creative Center** | ~200 rekordów | darmowe publiczne dane o trendujących produktach i hashtagach | niskie |
+| **Instagram** | **~10 zapytań** | **wyłącznie weryfikacja** produktów z krótkiej listy, nigdy odkrywanie | wymaga konta — patrz §16 |
+| **Ceneo / OLX / Erli** | ~25 produktów | saturacja PL poza Allegro | niskie |
+| **AliExpress** | ~25 produktów | landed cost, liczba zamówień, sourceability | niskie |
+| **DuckDuckGo HTML** | ~50 zapytań | zamiennik płatnego SERP API dla wyników PL | niskie |
+
+**Warstwa uprzejmości** (jeden wspólny moduł dla wszystkich scraperów): losowe opóźnienia 3–8 s, limit równoległości = 1 na domenę, respektowanie `robots.txt`, backoff wykładniczy przy 429, twardy dzienny limit per domena, przerwa nocna. Scraper przekraczający limit jest zatrzymywany przez kod, nie przez dostawcę.
+
+### 5.4 Zasada przydziału: drogie źródła tylko dla krótkiej listy
+
+To jest sedno oszczędności. Kosztowne w limitach źródła (Instagram, Trends, Ceneo, AliExpress, Meta Ads) **nigdy nie dotykają 3 500 materiałów**. Dotykają wyłącznie ~25 produktów dziennie, które przeszły bramki G1–G4 na danych z YouTube i TikToka.
+
+---
+
+## 6. Pipeline AI bez API — cztery warstwy
+
+| Tier | Narzędzie | Koszt | Wolumen dobowy | Zadanie |
+|---|---|---|---|---|
+| **T0** | czyste heurystyki (regex, słowniki, progi, statystyka) | 0 zł | 3 500 | odsiew ~75%: brak sygnału produktowego, śmieci, zły język, za niskie views |
+| **T1** | **Ollama, model lokalny 3–4B** | 0 zł | ~900 | binarna bramka: „czy jest tu fizyczny produkt do kupienia?” + zgrubna kategoria |
+| **T2** | **lokalne embeddingi** (`multilingual-e5-small`, ONNX) | 0 zł | ~250 | deduplikacja i mapowanie na Rolling Universe |
+| **T3** | **Claude Code headless** (`claude -p --output-format json`) | subskrypcja | **5–15 produktów** | product detection na trudnych przypadkach, creative potential, risk, Evidence Pack, weryfikacja końcowa |
+| **T4** | **Ty** | 10 min/dzień | 5 | werdykt na dziennej tablicy → learning loop |
+
+**Dlaczego to działa mimo słabszego modelu w T1.** Zadanie T1 jest binarne i łatwe — „czy w tym materiale występuje fizyczny produkt do kupienia?”. Mały model lokalny radzi sobie z tym dobrze. Wszystko, co niejednoznaczne (`confidence < 0.7`), nie jest zgadywane — **awansuje o poziom wyżej**, do T3. Rozkład kosztu przenosi się tam, gdzie faktycznie potrzeba jakości.
+
+**Jeśli Twój komputer nie uciągnie modelu lokalnego** (poniżej ~16 GB RAM): T1 wypada, T0 dostaje ostrzejsze progi, a wolumen wejściowy spada do ~1 500/dzień. System nadal działa, ale zawęź kategorie do trzech. To jest realna decyzja do podjęcia w Fazie 0, nie założenie.
+
+**Dyscyplina tokenowa T3:** brief dla Claude Code to skompresowany zestaw faktów (~10–15 tys. tokenów), nigdy surowe dane. Autor i audytor to nadal dwa osobne wywołania — audytor widzi tylko twierdzenia i dane, nie widzi uzasadnień autora.
+
+---
+
+## 7. Dzienny lejek
+
 ```
-breadth   = clamp01( log10(1+creators_qualified) / log10(31) )        // 30 twórców = maks
-volume    = clamp01( log10(1+items_qualified)    / log10(121) )
-altitude  = clamp01( log10(1+median_views_qual)  / log10(250001) )
-peaks     = clamp01( (1*items_100k + 2*items_500k + 4*items_1M) / 20 )
-crossplat = clamp01( (platforms_confirming - 1) / 2 )                 // 3 platformy = maks
-hhi_pen   = clamp01( (hhi_views - 0.25) / 0.45 )                      // koncentracja twórców
-
-organic_proof = 100 * clamp01(
-    0.32*breadth + 0.22*volume + 0.18*altitude + 0.18*peaks + 0.10*crossplat - 0.25*hhi_pen )
-```
-`qualified` = materiał ≥ 25 000 views.
-
-**MOMENTUM (15%)** — §6.2.
-
-**CREATOR DIVERSITY (10%)**
-Składowe: liczba niezależnych twórców, rozrzut wielkości kont (nano/micro/mid/mega — produkt pokazywany *wyłącznie* przez duże konta to sygnał opłaconego seedingu), liczba krajów, odsetek twórców z ≥2 udanymi materiałami (`repeat_success`), 1 − HHI.
-**Detektor kampanii:** ≥60% materiałów w oknie 5 dni + ten sam audio/format + zbliżone opisy → materiały klastrowane jako *jeden* sygnał + flaga `PAID_SEEDING_SUSPECTED`.
-
-**BUYING INTENT (10%)**
-Klasyfikacja komentarzy (Haiku, wsadowo) na: `WHERE_TO_BUY`, `PRICE_Q`, `SHIPPING_Q`, `NEED_IT`, `TAG_FRIEND`, `ALREADY_BOUGHT`, `NEGATIVE`, `IRRELEVANT`.
-```
-intent_rate = Σ(waga_klasy × liczba) / liczba_sklasyfikowanych
-wagi: WHERE_TO_BUY 1.0 | ALREADY_BOUGHT 1.0 | PRICE_Q 0.8 | SHIPPING_Q 0.7 | NEED_IT 0.6 | TAG_FRIEND 0.35
-```
-Wynik normalizowany jako **z-score względem mediany kategorii** — w każdej kategorii ludzie piszą „link?”, liczy się nadwyżka ponad normę.
-Minimum **150 sklasyfikowanych komentarzy z ≥5 różnych materiałów**, inaczej `UNKNOWN`.
-Komentarze to **purchase intent**, nigdy dowód sprzedaży — w Evidence Pack są w osobnej sekcji.
-
-**COMMERCIAL VALIDATION (10%)** — krzywa odwrócone U, nie „im więcej tym lepiej”:
-0 sprzedawców = ryzyko sourcingu; 3–40 = zdrowo; >200 = `COMMODITIZED`.
-Dodatkowo: rozpiętość cen, obecność dedykowanych sklepów jednoproduktowych, liczba i **długowieczność** reklam w Meta Ad Library (reklama działająca 60+ dni ≈ rentowna), tempo przyrostu recenzji na marketplace.
-Przechowywane w **osobnej kategorii** — `commercial_validation ≠ organic_proof`, nigdy się nie mieszają.
-
-**POLAND GAP (15%)** — §7.6.
-
-**CREATIVE POTENTIAL (10%)** — rubryka 0–5 na wymiar: visual hook, before/after, jasność problem→rozwiązanie, demonstrowalność, wow/ciekawość, zrozumiałość bez dźwięku, powtarzalność w UGC/AI-video, liczba odrębnych kątów reklamowych *znalezionych w istniejących materiałach*.
-Ocenia LLM, ale **musi zacytować ≥3 konkretne materiały** i opisać ich hook. Ocena bez cytatów jest odrzucana.
-
-**ECONOMICS (5%)** — landed cost (cena dostawcy + wysyłka), cena docelowa PL z pasma cenowego, marża brutto, gabaryt/waga, ryzyko baterii litowej (ograniczenia wysyłki), liczba wariantów, przydatność do COD. Brak dostawcy → `UNKNOWN` (nie 0).
-
-### 7.4 Winner Score
-
-```
-winner_base = Σ(w_i × s_i) / Σ(w_i)     // tylko po komponentach ≠ UNKNOWN
-winner      = winner_base × (1 − 0.4 × risk/100)
+~3 500  materiałów dziennie
+        YouTube 2 500 · TikTok 350 · Creative Center 200 · Reddit 450
+   ↓ T0 — heurystyki (0 zł, 0 AI)
+~900    z sygnałem produktowym
+   ↓ T1 — lokalny LLM, bramka binarna
+~250    kandydatów produktowych
+   ↓ T2 — dedup + mapowanie na Rolling Universe
+~35     NOWYCH produktów  +  aktualizacja ~1 000 śledzonych
+   ↓ bramki G1–G4 na CAŁYM universum (nie tylko na nowych)
+~25     produktów kwalifikuje się do walidacji rynkowej
+   ↓ Allegro · eBay · Meta Ads · Trends · Ceneo · AliExpress (tylko te 25)
+   ↓ bramki G5–G9
+~10     produktów do głębokiej analizy
+   ↓ T3 — Claude Code: Evidence Pack + weryfikacja krzyżowa
+   ↓ walidator cytowań
+DAILY BOARD: 5 pozycji  (0–2 HIGH-CONVICTION + reszta STRONG WATCH)
 ```
 
-| Komponent | Waga domyślna |
-|---|---|
-| Organic Proof | 25% |
-| Organic Momentum | 15% |
-| Poland Gap | 15% |
-| Creator Diversity | 10% |
-| Buying Intent | 10% |
-| Commercial Validation | 10% |
-| Creative Potential | 10% |
-| Economics | 5% |
+**Porównanie wolumenu z v1.0:** 3 500/dzień ≈ 24 500/tydzień wobec 50 000/tydzień w wersji płatnej. To **połowa**, nie 1/15 — bo darmowa quota YouTube okazuje się hojna, a zawężenie kategorii podnosi gęstość sygnału. Największa realna strata to Instagram jako źródło odkrywania.
 
-**Odstępstwo od Twojej propozycji (świadome):** Risk nie jest komponentem wagowym, tylko **bramką (G5) + mnożnikiem**. Powód: jako 5–10% wagi, poważne ryzyko regulacyjne dałoby się „przegłosować” dobrym wynikiem gdzie indziej. Jako mnożnik — nie da się.
+### 7.1 Harmonogram doby
 
-Wagi żyją w tabeli `score_weights` (wersjonowanej). Zmiana wag = nowa wersja + przeliczenie; historyczne wyniki zostają nietknięte, więc widać, co zmiana zrobiła.
-
-### 7.5 Confidence Score — osobna oś
-
-Confidence **nie patrzy na to, czy produkt jest dobry**. Patrzy, czy ocena jest wiarygodna.
-
-| Wymiar | Waga | Co mierzy |
+| Godzina | Zadanie | Czas trwania |
 |---|---|---|
-| Coverage | 20% | odsetek komponentów scoringu ≠ UNKNOWN |
-| Sample size | 20% | liczba materiałów, twórców, komentarzy, ofert PL — wobec progów minimalnych |
-| Freshness | 15% | średni wiek obserwacji ważony half-life |
-| Source independence | 15% | liczba niezależnych źródeł potwierdzających kluczowe twierdzenia |
-| Extraction certainty | 10% | pewność detekcji + czystość klastra dedupu + zgodność 3 przebiegów LLM |
-| History depth | 10% | liczba tygodni realnej historii (momentum na (A) czy na (A)+(B)) |
-| Contradictions | −20% (kara) | sprzeczne sygnały, nieudane zapytania kolektorów, `STALE` |
+| 06:00 | re-poll śledzonych materiałów (YouTube API) | ~5 min |
+| 06:10 | discovery: YouTube 50 zapytań | ~15 min |
+| 06:30 | discovery: TikTok + Creative Center (Playwright) | ~40 min |
+| 07:10 | T0 + T1 + T2: filtr, detekcja, dedup | ~25 min |
+| 07:35 | agregaty, momentum, bramki G1–G4 | ~5 min |
+| 07:40 | walidacja rynkowa dla ~25 produktów | ~30 min |
+| 08:10 | T3: Claude Code dla ~10 produktów | ~15 min |
+| 08:25 | Daily Board gotowa | — |
+| **Twoje 10 minut** | przegląd tablicy + werdykty | dowolna pora |
 
-```
-confidence = clamp( Σ(waga × wymiar) − 15 × liczba_krytycznych_UNKNOWN , 0, 100 )
-```
-Krytyczne pola: organic proof, momentum, poland gap, sourcing.
-
-Ranking sortuje po `winner`, ale **HIGH-CONVICTION wymaga obu progów**. Twój przykład: A (94/91) trafia do TOP; B (96/42) trafia do WATCH z listą brakujących dowodów.
-
-### 7.6 Poland Gap — jak odróżniamy LOW COMPETITION od NO MARKET
-
-To najważniejszy i najbardziej zawodny moduł, więc jest zbudowany jako **dwa niezależne pomiary**.
-
-**Krok 1 — polskie zapytania.**
-LLM generuje kandydatów nazw PL (tłumaczenie + nazwy potoczne + opis problemu, np. `wentylator na szyję`, `mini wentylator przenośny`, `wiatrak na szyję`), następnie **każde zapytanie jest walidowane empirycznie** — jeśli zwraca wyniki o innym intencie, jest odrzucane. Nie zgadujemy, jak Polacy to nazywają — sprawdzamy.
-
-**Krok 2 — PODAŻ PL (saturacja).**
-Allegro: liczba ofert, liczba sprzedawców, pasmo cenowe, czy jest dominująca marka.
-SERP PL: ile z TOP20 to realne sklepy sprzedające **ten** produkt (nie kategorię).
-Sklepy PL Shopify/Woo: wykrywane z SERP.
-Meta Ad Library PL: liczba aktywnych reklamodawców na te frazy.
-Social PL: liczba polskich twórców i materiałów o produkcie.
-```
-pl_supply = 100 * clamp01( 0.35*norm(oferty) + 0.25*norm(sprzedawcy) + 0.20*norm(reklamodawcy_PL)
-                          + 0.20*norm(tworcy_PL) )
-```
-
-**Krok 3 — POPYT PL (test istnienia rynku).** Bez tego kroku „brak wyników = winner” jest błędem.
-Cztery niezależne przesłanki, wystarczą ≥2:
-1. Google Trends PL dla frazy produktowej **lub problemowej** > szumu.
-2. Popyt kategorii istnieje na Allegro (produkty sąsiednie mają realne oferty i sprzedaż).
-3. **Transferowalność** — analiza rubrykowa: klimat, język (czy produkt wymaga angielskiego), rozmiar mieszkań/aut, wrażliwość cenowa, sezon, regulacje. Produkt do amerykańskiego pickupa nie przenosi się do PL.
-4. Precedens analogiczny — podobny produkt w tej kategorii już się w PL sprzedawał.
-
-```
-if pl_supply < 10 and pl_demand_evidence < 2:
-    poland_gap = min(poland_gap, 45)
-    flag NO_MARKET_RISK          // to nie jest luka, to pustka
-```
-
-**Krok 4 — wynik.**
-```
-poland_gap = 100 * clamp01( 0.55*(1 - pl_supply/100)
-                          + 0.25*global_demand_strength
-                          + 0.20*transferability )
-```
-Etykieta saturacji: `VIRGIN` (<10) / `EARLY` (10–35) / `CONTESTED` (35–70) / `SATURATED` (>70) + lista nazwanych konkurentów i pasmo cen.
+Cały cykl: **~2,5 godziny pracy komputera**, w tle. Jeśli komputer był wyłączony, kolejka pg-boss wznawia od miejsca przerwania przy najbliższym starcie.
 
 ---
 
-## 8. Evidence Pack
+## 8. Scoring — bez zmian, z dwiema korektami
 
-### 8.1 Zasada
+Wagi, wzory, bramki G1–G9, Winner Score i Confidence Score pozostają dokładnie takie jak w v1.0. Były projektowane niezależnie od źródła danych i ta decyzja się teraz zwraca.
 
-Każde istotne twierdzenie to rekord, nie zdanie:
+**Korekta 1 — próg `qualified` zależny od platformy.** Próg 25 000 views był kalibrowany pod TikToka. YouTube Shorts ma inny rozkład zasięgów, więc próg kwalifikacji materiału jest liczony jako **percentyl 75 w danej kategorii i na danej platformie**, a nie jako sztywna liczba. Wyliczany raz w tygodniu z własnych danych.
 
-```ts
-type Claim = {
-  key: string;                 // "organic.creators_qualified"
-  value: number | string | 'UNKNOWN';
-  unit?: string;
-  source_type: 'platform_api' | 'scraper' | 'serp' | 'marketplace_api' | 'ad_library' | 'llm_judgement';
-  source_url?: string;
-  snapshot_key?: string;       // R2: screenshot / miniatura — dowód przeżywa usunięcie treści
-  observed_at: string;
-  collector_run_id: string;
-  confidence: number;
-};
-```
+**Korekta 2 — `commercial_validation` z darmowych źródeł.** eBay Browse API + Allegro + Meta Ad Library + scrape AliExpress pokrywają: liczbę sprzedawców, pasma cen, długowieczność reklam i sourceability. Nie pokrywają Amazona. Efekt: `coverage` tego komponentu spada o ~20%, co **poprawnie** obniża Confidence, zamiast fałszować wynik. Progu 70 nie ruszam.
 
-**Walidator:** builder przechodzi po liście `required_claims` dla poziomu HIGH-CONVICTION. Brakuje źródła dla choćby jednego → produkt **nie może** dostać HIGH-CONVICTION, spada na WATCH z listą braków. To jest mechaniczna blokada halucynacji, nie instrukcja dla modelu.
-
-### 8.2 Struktura paczki
-
-1. **Product** — nazwa kanoniczna, aliasy, kategoria, opis, rozwiązywany problem, warianty
-2. **Organic evidence** — liczba materiałów i twórców, rozkład views, engagement, TOP 10 przykładów (link + views + data + autor + miniatura), szereg tygodniowy, trend direction
-3. **Commercial evidence** — sprzedawcy zagraniczni, pasma cen, sklepy jednoproduktowe, reklamy (liczba + długowieczność), dostawcy + landed cost
-4. **Poland evidence** — oferty Allegro, sprzedawcy, ceny, wyniki SERP PL, reklamodawcy PL, twórcy PL, etykieta saturacji, dowody popytu
-5. **Purchase intent** — rozkład klas komentarzy + 15 dosłownych cytatów z linkami (osobno od sprzedaży!)
-6. **Risks** — ryzyko produktowe, regulacyjne (CE/GPSR), IP/znaki towarowe, zwroty, logistyka, sezonowość, ryzyko polityk reklamowych
-7. **Unknowns** — jawna lista tego, czego **nie** udało się ustalić (widoczna w UI, nie schowana)
-8. **Final** — Winner Score + rozbicie na komponenty, Confidence + rozbicie, rekomendacja, 3–5 zdań uzasadnienia, pierwsze kroki testu
-
-Eksport: strona dashboardu + Markdown + PDF.
-
-### 8.3 Obsługa UNKNOWN
-
-Nigdy nie podstawiamy wartości domyślnej. Komponent `UNKNOWN` wypada ze średniej, wagi są renormalizowane po dostępnych komponentach, a `coverage` spada — co obniża Confidence. Dzięki temu brak danych **obniża pewność**, a nie fałszuje atrakcyjność w żadną stronę.
+**Progi decyzyjne bez zmian:**
+- 🔥 HIGH-CONVICTION TEST: winner ≥ 75 **i** confidence ≥ 70 **i** wszystkie bramki **i** Poland Gap ≥ 60 **i** risk ≤ 40
+- 🟡 WATCH: winner ≥ 55, albo winner ≥ 75 przy confidence < 70 — z jawną listą `promotion_requirements`
+- ❌ REJECT: reszta, z kodem powodu, nigdy kasowane
 
 ---
 
-## 9. Pipeline AI i kontrola kosztu
+## 9. Poland Gap na darmowych źródłach
 
-| Etap | Model | Wejście | Odsiew |
+Moduł zachowuje pełną logikę z v1.0 (podaż → popyt → transferowalność → wynik). Zmienia się tylko warstwa pozyskania danych — i akurat tutaj **strata jest minimalna**, bo najważniejsze polskie źródło, Allegro, ma darmowe API.
+
+| Sygnał | v1.0 (płatnie) | v2.0 (0 zł) | Strata |
 |---|---|---|---|
-| 0. Heurystyki (bez AI) | — | reguły: min. views, długość opisu, blacklisty, język | ~40% |
-| 1. Cheap filter | Haiku 4.5, batch, 1 wywołanie na ~20 materiałów | „czy jest fizyczny produkt do kupienia?” | ~85% reszty |
-| 2. Product detection | Sonnet 5, structured output | opis + OCR + top komentarze | — |
-| 3. Dedup tie-break | Sonnet 5, tylko szara strefa 0.75–0.92 | dwie karty produktu | — |
-| 4. Comment intent | Haiku 4.5, batch po 50 komentarzy | klasyfikacja | — |
-| 5. Deep analysis | **Opus 5**, ~20 produktów/tydzień | pełny feature set + surowe dowody | — |
-| 6. Final verification | Opus 5, osobny przebieg | „czy każde twierdzenie ma pokrycie w danych?” — audytor, nie autor | — |
+| Oferty i sprzedawcy PL | Allegro API | **Allegro API** | brak |
+| Ceny PL | Allegro + Ceneo | **Allegro API + scrape Ceneo** | brak |
+| Reklamodawcy PL | Meta Ad Library | **Meta Ad Library** | brak |
+| Wyniki wyszukiwania PL | Serper / DataForSEO | **DuckDuckGo HTML, 50 zapytań/dzień** | mniejsza dokładność rankingu |
+| Twórcy PL | Apify | **YouTube API z `regionCode=PL` + ręczny TikTok** | umiarkowana |
+| Popyt PL | Google Trends | **Google Trends** (30 zapytań/dzień z backoffem i cache) | brak |
 
-Zabezpieczenia: cache po hashu promptu, hard budget cap per run (przekroczenie = zatrzymanie i alert, nie ciche degradowanie), koszt logowany per etap w `pipeline_runs`, każdy output walidowany JSON Schema z jednym retry.
-
-Krok 6 jest celowo oddzielony od kroku 5: **autor i audytor to dwa różne wywołania**, audytor widzi tylko twierdzenia i dane, nie widzi uzasadnień autora.
+**Test istnienia rynku (§krok 3 z v1.0) zostaje bez zmian** — cztery przesłanki, wystarczą dwie, a przy `pl_supply < 10` i mniej niż dwóch dowodach popytu wynik jest twardo cięty do 45 z flagą `NO_MARKET_RISK`. To najważniejszy bezpiecznik systemu i darmowe źródła w pełni go obsługują.
 
 ---
 
-## 10. Schemat bazy danych
+## 10. Momentum — lepsze niż w wersji płatnej
+
+Bez zmian koncepcyjnie (cohort velocity + tracked velocity), ale dzienna kadencja zmienia jakość danych na korzyść:
+
+| | v1.0 (tygodniowo) | v2.0 (dziennie) |
+|---|---|---|
+| Punkty pomiarowe / miesiąc | 4 | **30** |
+| Start tracked velocity | ~2–3 tygodnie | **2–3 dni** |
+| Wykrycie akceleracji | opóźnienie do 7 dni | **opóźnienie do 24 h** |
+| Koszt re-pollu | opłata za scrape | **~110 jednostek quoty = 0 zł** |
+
+Dzienna rozdzielczość pozwala też realnie zaimplementować alert `ACCELERATION` w oknie 72 h — w v1.0 przy kadencji tygodniowej było to naciągane.
+
+---
+
+## 11. Evidence Pack — bez zmian
+
+Struktura `Claim`, walidator `required_claims`, 8 sekcji paczki, jawna lista `unknowns` — wszystko jak w v1.0. Jedyna zmiana: `snapshot_key` wskazuje na plik w lokalnym katalogu `./evidence/YYYY-MM-DD/`, a nie na obiekt w Cloudflare R2. Screenshoty stron ofert i SERP robi Playwright, który i tak jest już uruchomiony.
+
+---
+
+## 12. Baza danych — różnice względem v1.0
+
+Schemat z v1.0 zostaje w całości. Dochodzą trzy tabele obsługujące Rolling Universe i budżety limitów:
 
 ```sql
--- ŹRÓDŁA I ZBIERANIE ------------------------------------------------------
-platforms(id, code, name, capabilities jsonb)                      -- czy daje shares/saves/historię
-sources(id, platform_id, kind, config jsonb, enabled, last_run_at)
-collector_runs(id, source_id, started_at, finished_at, status,
-               items_fetched, cost_usd, error jsonb)
+-- Śledzenie dziennych zmian — źródło Daily Board
+product_daily_deltas(
+  product_id, day,
+  winner_score, winner_delta,
+  confidence_score, confidence_delta,
+  tier, tier_changed_from,
+  change_events text[],          -- NEW_ENTRY | TIER_UP | SCORE_JUMP | CONFIDENCE_JUMP
+                                 -- | MOMENTUM_FLIP | PL_URGENCY
+  board_eligible boolean,
+  PRIMARY KEY(product_id, day))
 
-creators(id, platform_id, external_id, handle, follower_count,
-         country, tier, first_seen_at, last_seen_at,
-         UNIQUE(platform_id, external_id))
+-- Zawartość tablicy z danego dnia (historia decyzji)
+daily_boards(
+  id, day, slot, product_id, score_id, tier,
+  reason_label,                  -- „dlaczego dziś”
+  user_verdict,                  -- TEST | SKIP | LATER | null
+  user_note, verdict_at,
+  UNIQUE(day, slot))
 
-content_items(id, platform_id, external_id, creator_id, url,
-              caption text, hashtags text[], language,
-              published_at timestamptz, discovered_at timestamptz,
-              thumbnail_key, ocr_text text, has_product boolean,
-              filter_stage text, raw jsonb,
-              UNIQUE(platform_id, external_id))
-
--- SZEREGI CZASOWE (partycjonowane miesięcznie) ---------------------------
-metric_observations(content_item_id, observed_at, views, likes, comments,
-                    shares, saves, collector_run_id,
-                    PRIMARY KEY(content_item_id, observed_at)) PARTITION BY RANGE(observed_at)
-
-comments(id, content_item_id, external_id, author_handle, text,
-         like_count, published_at, collected_at)
-comment_intents(comment_id, intent_class, confidence, model, analyzed_at)
-
--- PRODUKTY ---------------------------------------------------------------
-product_candidates(id, content_item_id, raw_name, canonical_guess,
-                   category_path text[], problem_solved, aliases text[],
-                   detection_confidence, model, evidence_refs jsonb, created_at)
-
-products(id, canonical_name, slug, category_path text[], description,
-         problem_solved, embedding vector(1024),
-         first_seen_at, last_signal_at, status, created_at)
-
-product_aliases(id, product_id, alias, lang, source, confidence,
-                UNIQUE(product_id, alias, lang))
-
-product_content_links(product_id, content_item_id, link_confidence,
-                      linked_by, PRIMARY KEY(product_id, content_item_id))
-
-product_merges(id, kept_product_id, merged_product_id, method,
-               similarity, decided_by, decided_at, reversible boolean)
-
--- AGREGATY ---------------------------------------------------------------
-product_daily_signals(product_id, day, new_items, distinct_creators,
-                      views_sum, views_median, engagement_rate,
-                      items_10k, items_50k, items_100k, items_500k, items_1m,
-                      PRIMARY KEY(product_id, day))
-
-product_weekly_signals(product_id, week_start, ... , PRIMARY KEY(product_id, week_start))
-
-momentum_snapshots(id, product_id, computed_at, slope_items, slope_views,
-                   slope_creators, acceleration, trend_direction,
-                   momentum_score, history_weeks, input_mode)  -- 'cohort' | 'cohort+tracked'
-
--- RYNEK ------------------------------------------------------------------
-commercial_signals(id, product_id, country, signal_type, value numeric,
-                   value_text, currency, source_type, source_url,
-                   snapshot_key, observed_at, collector_run_id)
-
-poland_market_signals(id, product_id, signal_type, value numeric, value_text,
-                      query_used, source_type, source_url, snapshot_key,
-                      observed_at, collector_run_id)
-
-suppliers(id, product_id, platform, url, unit_price, shipping_cost,
-          moq, ship_days, order_count, observed_at)
-
--- OCENY I DOWODY ---------------------------------------------------------
-score_weights(id, version, weights jsonb, thresholds jsonb, active, created_at)
-
-scores(id, product_id, weights_version, computed_at,
-       organic_proof, momentum, creator_diversity, buying_intent,
-       commercial_validation, poland_gap, creative_potential, economics,
-       risk_score, winner_score, confidence_score,
-       coverage numeric, gates_passed jsonb, component_reasons jsonb)
-       -- IMMUTABLE: nowy wynik = nowy wiersz
-
-evidence_claims(id, product_id, score_id, claim_key, value_num, value_text,
-                unit, source_type, source_url, snapshot_key,
-                observed_at, collector_run_id, confidence)
-
-evidence_packs(id, product_id, score_id, built_at, model, payload jsonb,
-               validation_status, missing_claims text[])
-
-analyses(id, product_id, stage, model, prompt_hash, input_tokens,
-         output_tokens, cost_usd, latency_ms, status, output jsonb, created_at)
-
--- DECYZJE ----------------------------------------------------------------
-rankings(id, product_id, score_id, tier, rank, period_start, period_end)
-   -- tier: 'high_conviction' | 'watch' | 'rejected'
-
-rejections(id, product_id, score_id, reason_code, reason_text,
-           winner_score, confidence_score, rejected_at)
-   -- reason_code ENUM: SINGLE_CREATOR_VIRAL | DECLINING_MOMENTUM | PL_SATURATED
-   --   | NO_MARKET_SIGNAL | MARGIN_TOO_LOW | REGULATORY_BLOCKER | IP_RISK
-   --   | FRAGILE_HIGH_RETURNS | NOT_SOURCEABLE | INSUFFICIENT_EVIDENCE
-   --   | NOT_TRANSFERABLE_PL | COMMODITIZED | PAID_SEEDING_SUSPECTED
-
-watchlist(id, product_id, added_at, promotion_requirements jsonb, note)
-   -- promotion_requirements = CZEGO KONKRETNIE BRAKUJE, żeby awansować
-
-alerts(id, product_id, alert_type, payload jsonb, created_at, seen_at)
-
--- LEARNING LOOP (schemat gotowy w V1, wypełniany od Fazy 3) --------------
-experiments(id, product_id, started_at, ended_at, channel, budget, status, notes)
-experiment_results(id, experiment_id, day, impressions, clicks, ctr, cpc,
-                   spend, orders, revenue, cvr, cpa, roas, returns, margin)
-
-settings(key, value jsonb, updated_at)
-pipeline_runs(id, kind, started_at, finished_at, status,
-              stage_stats jsonb, total_cost_usd)
+-- Twarde liczniki darmowych limitów — pilnowane przez kod, nie przez dostawcę
+api_quota_ledger(
+  id, provider, day, units_used, units_limit,
+  calls_made, last_call_at, throttled_until,
+  UNIQUE(provider, day))
 ```
 
-**Indeksy:** `content_items(published_at DESC)`, `content_items(creator_id)`, `product_content_links(product_id)`, `products USING ivfflat(embedding vector_cosine_ops)`, `products USING gin(canonical_name gin_trgm_ops)`, `metric_observations` partycje + `(content_item_id, observed_at DESC)`, `scores(product_id, computed_at DESC)`, `evidence_claims(product_id, claim_key)`, `poland_market_signals(product_id, signal_type, observed_at DESC)`.
+Indeksy dodatkowe: `product_daily_deltas(day, board_eligible)`, `daily_boards(day)`, `api_quota_ledger(provider, day)`.
 
-**Zasada niezmienności:** `scores`, `evidence_claims`, `metric_observations`, `rejections` są append-only. Nic się nie nadpisuje — historia ocen jest tym, co pozwoli później zmierzyć, czy system się poprawia.
-
----
-
-## 11. Dashboard
-
-| Widok | Zawartość |
-|---|---|
-| **HOME** | TOP WINNERS TODAY — karty: nazwa, Winner, Confidence, Organic Proof, Momentum + trend direction, Poland Gap + etykieta saturacji, Risk. Nad listą: „przeanalizowano N sygnałów, odrzucono M, zakwalifikowano K”. Zero wyników = jawny komunikat z uzasadnieniem. |
-| **DISCOVER** | Wszystkie produkty, filtry (kategoria, kraj, trend, score, saturacja), sortowanie, wyszukiwanie po aliasach. |
-| **PRODUCT** | Pełny Evidence Pack: rozbicie score'ów z uzasadnieniami, wykres tygodniowy, TOP materiały z miniaturami, cytaty komentarzy, tabela rynku PL, ryzyka, **sekcja UNKNOWNS**, eksport MD/PDF. |
-| **WATCHLIST** | Produkty z jawną listą „czego brakuje do awansu” (np. „potrzeba 3 kolejnych niezależnych twórców” / „brak dostawcy”). |
-| **REJECTED** | Baza odrzuceń z kodem powodu, filtrowalna. Nic nie znika. |
-| **SOURCES** | Stan każdego kolektora: ostatni run, sukces/porażka, pobrane itemy, koszt, awarie. |
-| **SETTINGS** | Wagi (z podglądem: „jak zmieni się ranking”), progi bramek, kraje, kategorie, budżet AI, kadencja. |
+`user_verdict` w `daily_boards` to **learning loop działający od dnia 1** — praktycznie darmowy, a to najcenniejsze dane, jakie ten system może zbierać.
 
 ---
 
-## 12. Alerty
+## 13. Dashboard i dzienny rytuał 10 minut
 
-Trzy typy, z **histerezą** (warunek musi utrzymać się przez 2 kolejne przebiegi — inaczej szum):
-1. `THRESHOLD_CROSSED` — produkt przekroczył próg HIGH-CONVICTION.
-2. `ACCELERATION` — z-score tygodniowego wzrostu > 2 w ostatnich 72 h.
-3. `PL_COMPETITOR_APPEARED` — pojawił się polski reklamodawca lub oferta na obserwowany produkt (to alert *pilności*: okno się zamyka).
+Widoki z v1.0 zostają. HOME zmienia się w **DAILY BOARD**:
 
-Limit: max 3 alerty dziennie, priorytetyzowane po Winner × Confidence.
+- 5 kart, każda z etykietą **„dlaczego dziś”** (`NEW_ENTRY`, `TIER_UP`, `PL_URGENCY`…)
+- Winner, Confidence, Organic Proof, Momentum z trend direction, Poland Gap z etykietą saturacji, Risk
+- trzy przyciski werdyktu: **TESTUJĘ / POMIJAM / OBSERWUJĘ** — jedno kliknięcie zapisuje do `daily_boards.user_verdict`
+- nagłówek: „przeanalizowano 3 500 sygnałów, odrzucono 3 475, na tablicy 5”
+- gdy kwalifikuje się mniej niż 5 — jawny komunikat, nigdy dobieranie słabszych
 
----
-
-## 13. Plan MVP — kolejność implementacji i kryteria odbioru
-
-Po każdej fazie: testy + przegląd realnych danych + raport dla Ciebie. Faza nie jest „zrobiona”, dopóki kryterium odbioru nie jest zmierzone.
-
-### FAZA 1 — Fundament i dowód organiczny (~2–3 tygodnie)
-| # | Zakres | Kryterium odbioru |
-|---|---|---|
-| 1.1 | Monorepo, DB, migracje, seed taksonomii | migracje przechodzą w obie strony |
-| 1.2 | Interfejs `Collector` + adapter YouTube (najstabilniejszy) | 1 000 realnych materiałów w bazie z metrykami |
-| 1.3 | Adaptery TikTok + Instagram (Apify) | ≥90% skuteczność pobrań na próbce 500 |
-| 1.4 | Cheap filter + product detection | ręczna kontrola 100 sztuk: precyzja detekcji ≥ 0.85 |
-| 1.5 | Normalizacja + deduplikacja | **zbiór 200 oznaczonych par: precyzja ≥ 0.95** |
-| 1.6 | Agregacja sygnałów + rollupy | wyniki zgodne z ręcznym przeliczeniem na 10 produktach |
-| 1.7 | Organic Proof + Creator Diversity + bramki G1–G4 | ranking TOP 20 zgodny z Twoją intuicją w ≥70% |
-| 1.8 | Evidence Pack v1 + walidator cytowań | 0 twierdzeń bez `source_url` |
-| 1.9 | Dashboard: HOME + PRODUCT + REJECTED | działa na realnych danych |
-
-**Wynik fazy 1:** system realnie znajduje produkty z twardym dowodem organicznym i potrafi uzasadnić każdą liczbę.
-
-### FAZA 2 — Momentum, Polska, decyzja (~2–3 tygodnie)
-2.1 Momentum (cohort velocity) + trend direction · 2.2 Refresh metryk → tracked velocity · 2.3 Comment intent + kalibracja bazowej stopy per kategoria · 2.4 Commercial validation + sourcing/landed cost · 2.5 **Poland Gap** (Allegro API + SERP PL + Ads PL + social PL + test popytu) · 2.6 Risk + bramki G5–G9 · 2.7 Creative Potential · 2.8 Winner + Confidence + pełne bramki · 2.9 Deep analysis (Opus) + final verification · 2.10 Dashboard: DISCOVER, WATCHLIST, SOURCES, SETTINGS
-
-**Kryterium odbioru fazy 2 — backtest:** 15 produktów, które w PL faktycznie sprzedawały w latach 2024–2025, i 15, które padły. System przetwarza dane z okna *sprzed* ich sukcesu. Wymóg: **mediana Winner Score winnerów istotnie wyższa niż flopów, przy ≤2 flopach w TOP 10.** Bez tego wagi są tylko zgadywaniem — z tym mamy punkt odniesienia do kalibracji.
-
-### FAZA 3 — Automatyzacja i uczenie (~2 tygodnie)
-3.1 Alerty z histerezą · 3.2 Cron + budżety + monitoring kosztów · 3.3 `experiments` / `experiment_results` + ręczny wpis wyników (CTR/CPC/CVR/CPA/ROAS/zwroty/marża) · 3.4 Raport „cechy produktów, które faktycznie sprzedawały” · 3.5 Adaptacyjne wagi — **dopiero po ≥20 realnych testach**, jako propozycja do Twojej akceptacji, nie automat.
-
-Bez ML w V1. Najpierw dobre dane.
+Dochodzi widok **QUOTA** (rozszerzenie SOURCES): zużycie każdego darmowego limitu dzisiaj, prognoza wyczerpania, ostatnie błędy. Przy zerowym budżecie limity API są zasobem krytycznym i muszą być widoczne.
 
 ---
 
-## 14. Ryzyka i ograniczenia
+## 14. Plan MVP — przeprojektowany pod zero kosztu
 
-**Techniczne**
-- **Instagram** to najsłabsze ogniwo: brak publicznego API, brak `saves`/`shares`, największa awaryjność scrapingu. Mitygacja: TikTok+YT jako motor objętości, IG jako potwierdzenie, adapter wymienny (zmiana dostawcy = jeden plik).
-- **Momentum wymaga historii.** Cohort velocity daje sensowny sygnał od dnia 1, ale pełna dokładność przychodzi po 3–4 tygodniach zbierania. To okres rozbiegu, nie wada.
-- **Views ≠ organiczność.** Boostowane posty i spark ads wyglądają jak organik. Mitygacja: wymóg dywersyfikacji twórców, detektor sygnatury kampanii, flaga `PAID_SEEDING_SUSPECTED`.
-- **Google Trends** dla niszowych fraz PL zwraca szum. Dlatego jest jedną z czterech przesłanek popytu, nigdy jedyną.
-- **Zmiany po stronie platform** popsują kolektory — stąd widok SOURCES i alarmowanie o cichych awariach (kolektor zwracający 0 wyników to błąd, nie „brak produktów”).
+Kolejność zmieniona: **najpierw jedno źródło, które daje najwięcej za darmo** (YouTube), pełna pętla end-to-end na nim, dopiero potem rozszerzanie. Dzięki temu działający system masz po ~10 dniach, a nie po 6 tygodniach.
 
-**Merytoryczne**
-- Poland Gap ma **najwyższą niepewność** z całego systemu — dane o polskim rynku są rozproszone. Dlatego ma osobny test istnienia popytu i mocno wpływa na Confidence.
-- Backtest z fazy 2 opiera się na małej próbce (30). Da kierunek kalibracji, nie statystyczny dowód.
-- System szacuje **prawdopodobieństwo**, nie pewność. Stąd `HIGH-CONVICTION TEST` — najwyższy uczciwy poziom to „to zasługuje na Twój budżet testowy”, a nie „to jest winner”.
+### FAZA 0 — Fundament i weryfikacja limitów (2–3 dni)
+Docker Compose (Postgres + pgvector), schemat i migracje, pg-boss, `api_quota_ledger` z twardym licznikiem, rejestracja kluczy: YouTube, Allegro, eBay, Meta Ad Library, Reddit.
+**Odbiór:** każdy klucz zweryfikowany empirycznie realnym wywołaniem; rzeczywiste limity zapisane w konfiguracji; decyzja o Ollamie na podstawie testu wydajności na Twoim sprzęcie.
 
-**Prawne i kosztowe**
-- Zbieramy wyłącznie dane publiczne, minimalizujemy dane osobowe (publiczny handle + liczniki, bez profilowania osób), respektujemy limity dostawców.
-- Sprzedaż w EU: **GPSR** (od XII 2024) nakłada obowiązki na importera — dokumentacja bezpieczeństwa, dane producenta, oznaczenia. To realny filtr, dlatego jest bramką G5, a nie przypisem.
-- Szacunkowy koszt miesięczny przy pełnym pipeline: scraping ~350–1000 PLN, LLM ~150–500 PLN, infrastruktura ~120–250 PLN. **Razem ~600–1750 PLN/mies.** Główny driver to objętość scrapingu — regulowana kadencją i liczbą hashtagów.
+### FAZA 1 — Pełna pętla na samym YouTube (~5 dni)
+Kolektor YouTube z menedżerem quoty → T0 heurystyki → T1 lokalny LLM → detection → T2 dedup i Rolling Universe → Organic Proof + Creator Diversity → bramki G1–G4 → Daily Board v1 (bez Poland Gap) → minimalny dashboard.
+**Odbiór:** 2 500 filmów dziennie w bazie przy zużyciu < 6 000 jednostek; deduplikacja: **precyzja ≥ 0,95 na 200 ręcznie oznaczonych parach**; tablica generuje się codziennie automatycznie.
 
----
+### FAZA 2 — Momentum i drugie źródło (~4 dni)
+Dzienny re-poll → tracked velocity → trend direction i akceleracja; kolektor TikTok (Playwright) z warstwą uprzejmości; TikTok Creative Center; Reddit; comment intent na T1.
+**Odbiór:** tracked velocity liczone na ≥3 punktach pomiarowych; TikTok zbiera ~350/dzień bez blokad przez 7 dni z rzędu.
 
-## 15. Czego system celowo NIE robi
+### FAZA 3 — Polska i walidacja rynkowa (~5 dni)
+Allegro API → eBay Browse → Meta Ad Library → Trends z cache → DuckDuckGo → Ceneo/AliExpress dla krótkiej listy; Poland Gap z testem istnienia rynku; Risk, Economics; bramki G5–G9.
+**Odbiór:** Poland Gap policzony dla 25 produktów dziennie w ramach limitów; ręczna kontrola 10 produktów potwierdza, że `pl_supply` zgadza się z tym, co widzisz na Allegro.
 
-- Nie generuje listy 500 produktów.
-- Nie ocenia produktu na podstawie jednego wiralnego filmu (bramka G3).
-- Nie traktuje reklam jako dowodu organicznego (osobne kategorie sygnałów).
-- Nie traktuje komentarzy jako dowodu sprzedaży (osobna sekcja Evidence Pack).
-- Nie zakłada, że brak wyników w PL = okazja (test popytu, §7.6 krok 3).
-- Nie wypełnia braków szacunkami — `UNKNOWN` / `INSUFFICIENT EVIDENCE`.
-- Nie mówi „to jest winner”. Mówi: `HIGH-CONVICTION TEST` / `WATCH` / `REJECT`.
+### FAZA 4 — Głęboka analiza i Evidence Pack (~4 dni)
+Integracja Claude Code headless, brief kompresujący fakty, autor + audytor jako osobne wywołania, walidator cytowań, pełny Evidence Pack, Daily Board z werdyktami, widok QUOTA.
+**Odbiór:** zero twierdzeń bez `source_url` w wygenerowanych paczkach; pełny cykl dobowy przechodzi bez ingerencji przez 5 dni z rzędu.
 
----
+### FAZA 5 — Dopięcie (~3 dni)
+Instagram jako weryfikacja krótkiej listy; alerty z histerezą; backtest; raport z werdyktów.
+**Odbiór — backtest:** 15 produktów, które w PL faktycznie sprzedawały w latach 2024–2025, i 15, które padły; system przetwarza dane z okna sprzed ich sukcesu; wymóg: mediana Winner Score winnerów istotnie wyższa niż flopów, przy maksymalnie 2 flopach w TOP 10.
 
-## 16. Pytania do decyzji przed startem implementacji
-
-1. **Budżet miesięczny na źródła danych** — determinuje objętość zasiewu (ile hashtagów × ile krajów × jaka kadencja).
-2. **Kategorie startowe** — pełne spektrum czy 3–5 kategorii (dom, gadżety, akcesoria auto, zwierzęta, sport)? Zawężenie znacząco poprawia trafność w V1.
-3. **Instagram na starcie czy w drugiej kolejności?** Sugeruję YT+TikTok w fazie 1, IG w 1.3 — inaczej najbardziej awaryjne źródło blokuje cały fundament.
-4. **Hosting bazy** — Neon czy Supabase (jeśli chcesz od razu auth i storage).
-5. **Backtest** — czy dasz listę 15 produktów, które w PL sprzedawały, i 15, które padły? To najmocniejsza rzecz, jaką można zrobić dla kalibracji wag.
+**Razem: ~23 dni roboczych.** Pierwsza działająca tablica po Fazie 1, czyli po ~8 dniach.
 
 ---
 
-**Status: czekam na akceptację architektury. Implementacji nie rozpoczynam.**
+## 15. KOSZTORYS — 0 zł/miesiąc
+
+| Pozycja | v1.0 | **v2.0** | Czym płacisz zamiast pieniędzy |
+|---|---|---|---|
+| Scraping social | 350–1000 zł | **0 zł** | limit quoty YouTube; czas pracy komputera; utrzymanie scraperów |
+| SERP API | w powyższym | **0 zł** | 50 zapytań DuckDuckGo dziennie zamiast nieograniczonego SERP |
+| LLM API | 150–500 zł | **0 zł** | limit użycia Twojej subskrypcji Claude; jakość T1 niższa niż Haiku |
+| Baza danych | 60–120 zł | **0 zł** | miejsce na dysku (~2 GB po roku) |
+| Hosting aplikacji | 40–80 zł | **0 zł** | komputer musi być włączony w oknie 06:00–08:30 |
+| Storage dowodów | 20–50 zł | **0 zł** | miejsce na dysku (~5 GB/rok screenshotów) |
+| Monitoring | 0–60 zł | **0 zł** | logi na dysku zamiast Sentry |
+| **RAZEM** | **600–1750 zł/mies.** | **0 zł/mies.** | **~10 min dziennie Twojego czasu + prąd** |
+
+**Koszty jednorazowe:** 0 zł. Wszystkie potrzebne konta (Google Cloud dla YouTube API, Allegro Developer, eBay Developer, Meta for Developers, Reddit) są bezpłatne. Meta wymaga weryfikacji tożsamości — bezpłatnej, ale zajmuje kilka dni, więc warto złożyć w Fazie 0.
+
+**Realny koszt ukryty, który muszę nazwać:** zużycie prądu przy ~2,5 h pracy komputera dziennie to rząd 3–6 zł miesięcznie. Jeśli traktujemy to dosłownie, „zero” to w praktyce „poniżej 10 zł miesięcznie”.
+
+---
+
+## 16. Ryzyka specyficzne dla wersji zerokosztowej
+
+**Ryzyko konta na Instagramie — jedyne, które traktuję poważnie.**
+IG nie ma darmowego API do odkrywania. Scraping wymaga zalogowanej sesji, a nadużycie kończy się blokadą konta. Dlatego w v2.0 Instagram:
+- **nie jest źródłem odkrywania** — tylko weryfikacją produktów już wybranych,
+- wykonuje **~10 zapytań dziennie**, w tempie ludzkim,
+- działa na **osobnym koncie**, nie na Twoim głównym,
+- jest **całkowicie opcjonalny** — wyłączenie go obniża `crossplat` w Organic Proof i lekko Confidence, ale nie psuje systemu.
+
+To świadome odwrócenie Twojego pierwotnego założenia („najczęściej Instagram”). Przy zerowym budżecie IG jest źródłem o najgorszym stosunku wartości do ryzyka.
+
+**Zależność od włączonego komputera.** Cykl wymaga ~2,5 h dziennie. pg-boss czyni pipeline wznawialnym, więc pominięty dzień nie psuje danych — tworzy lukę w szeregu czasowym, którą momentum interpretuje jako brak pomiaru, nie jako zero. Trzy dni z rzędu bez uruchomienia zaczynają obniżać Confidence przez `freshness`.
+
+**Kruchość scraperów.** TikTok zmieni strukturę strony i scraper padnie — to kwestia czasu, nie prawdopodobieństwa. Mitygacja: YouTube (oficjalne API) jest głównym motorem i sam wystarcza do działania systemu; TikTok jest wzmocnieniem. Kolektor zwracający 0 wyników podnosi alarm jako **awaria**, nigdy jako „brak produktów”.
+
+**Zmiany darmowych limitów.** Dostawcy mogą je obniżyć. `api_quota_ledger` z konfigurowalnymi progami pozwala zareagować zmianą jednej wartości, bez przepisywania kolektora.
+
+**Jakość modelu lokalnego.** Model 3–4B myli się częściej niż Haiku. Mitygacja strukturalna: T1 rozstrzyga wyłącznie pytanie binarne, a wszystko poniżej `confidence 0.7` awansuje do T3 zamiast być zgadywane.
+
+**Mniejszy wolumen = wolniejsze zapełnianie universum.** Po miesiącu ~1 000 śledzonych produktów zamiast ~4 000. Konsekwencja: przez pierwsze 2 tygodnie tablica bywa niepełna. Nie jest to powód do obniżenia progów.
+
+---
+
+## 17. Kiedy zero przestaje wystarczać
+
+Nie namawiam — podaję progi, żebyś rozpoznał moment sam:
+
+- chcesz obsłużyć **więcej niż 5 kategorii** naraz → wąskim gardłem staje się quota YouTube,
+- potrzebujesz **ponad 1 000 materiałów TikToka dziennie** → lokalny scraping przestaje być bezpieczny,
+- chcesz, żeby system działał **gdy komputer jest wyłączony**.
+
+Pierwsza rzecz warta zapłacenia w takiej sytuacji to **nie** API do AI, tylko **wolumen TikToka** (Apify, ~80–150 zł/mies.). Warstwa AI zostaje darmowa najdłużej.
+
+---
+
+## 18. Pytania do decyzji przed startem
+
+1. **Kategorie startowe** — teraz to decyzja krytyczna, nie kosmetyczna. Przy zerowym budżecie zawężenie do **3–5 kategorii** (np. dom i organizacja, gadżety, akcesoria samochodowe, zwierzęta) jest tym, co rekompensuje mniejszy wolumen. Które?
+2. **Sprzęt** — ile RAM ma maszyna, na której to pobiegnie? Poniżej 16 GB rezygnujemy z Ollamy i zaostrzamy heurystyki (§6).
+3. **Plan Claude** — Pro czy wyższy? Ustawia `DEEP_ANALYSIS_DAILY_LIMIT` na 5 albo 15.
+4. **Instagram** — akceptujesz wariant „osobne konto, 10 zapytań dziennie, tylko weryfikacja”, czy wolisz całkowicie go pominąć w V1?
+5. **Backtest** — czy dasz listę 15 produktów, które w PL sprzedawały, i 15, które padły? Przy cieńszych danych kalibracja wag jest ważniejsza niż w wersji płatnej.
+
+---
+
+**Status: czekam na akceptację architektury v2.0. Implementacji nie rozpoczynam.**
